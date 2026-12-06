@@ -174,6 +174,18 @@ internal actual object UsenetPlatform {
         if (ready) sidecar.prefetch(owner, stream, season, episode, profileId)
     }
 
+    actual suspend fun prefetchNextEpisode(
+        owner: Any,
+        stream: StreamItem,
+        season: Int?,
+        episode: Int?,
+        profileId: Int,
+    ): StreamItem? = if (ready) sidecar.prefetchNextEpisode(owner, stream, season, episode, profileId) else null
+
+    actual fun promotePreparedSession(url: String?) {
+        if (ready && url != null && UsenetEngineUrls.isSession(url)) sidecar.promotePreparedSession(url)
+    }
+
     actual fun cancelPrefetch(owner: Any) {
         if (ready) sidecar.cancelPrefetch(owner)
     }

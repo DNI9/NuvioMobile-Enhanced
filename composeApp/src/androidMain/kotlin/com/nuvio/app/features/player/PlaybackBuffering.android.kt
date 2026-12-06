@@ -94,8 +94,9 @@ internal fun DataSource.Factory.withPlaybackBuffering(
     context: Context,
     settings: PlayerSettingsUiState,
     bufferedUrls: Set<String>,
+    allowNativeReadAhead: Boolean = true,
 ): DataSource.Factory {
-    if (bufferedUrls.isEmpty() || (!settings.vodDiskCacheEnabled && !settings.exoNativeMemoryEnabled)) return this
+    if (bufferedUrls.isEmpty() || (!settings.vodDiskCacheEnabled && (!settings.exoNativeMemoryEnabled || !allowNativeReadAhead))) return this
     val plainFactory = this
     val cacheDirectory = context.cacheDir
     var bufferedFactory: DataSource.Factory = plainFactory
@@ -105,7 +106,7 @@ internal fun DataSource.Factory.withPlaybackBuffering(
             .setUpstreamDataSourceFactory(plainFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
-    val readAheadBytes = settings.nativeReadAheadBytes()
+    val readAheadBytes = if (allowNativeReadAhead) settings.nativeReadAheadBytes() else 0L
     if (readAheadBytes > 0L) {
         val upstreamFactory = bufferedFactory
         bufferedFactory = DataSource.Factory {

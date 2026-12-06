@@ -128,6 +128,14 @@ internal expect object UsenetPlatform {
     /** Opens [stream] ahead of its Play when the user turned prefetching on; [owner] is the asking screen. */
     fun prefetch(owner: Any, stream: StreamItem, season: Int?, episode: Int?, profileId: Int)
 
+    /**
+     * Opens [stream] for the upcoming episode as a secondary prepared session without interrupting active playback.
+     */
+    suspend fun prefetchNextEpisode(owner: Any, stream: StreamItem, season: Int?, episode: Int?, profileId: Int): StreamItem?
+
+    /** Promotes a prefetched standby session matching [url] into the active playback slot. */
+    fun promotePreparedSession(url: String?)
+
     /** Drops the session [owner] prefetched and nobody played. */
     fun cancelPrefetch(owner: Any)
 

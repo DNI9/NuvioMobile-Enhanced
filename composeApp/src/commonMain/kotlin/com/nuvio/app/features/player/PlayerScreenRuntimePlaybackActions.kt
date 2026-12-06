@@ -39,6 +39,7 @@ internal fun PlayerScreenRuntime.updatePlaybackSnapshot(
     playbackKey: PlaybackKey = activePlaybackKey,
 ): Boolean {
     if (playbackKey != activePlaybackKey) return false
+    if (snapshot.playbackToken != 0L && snapshot.playbackToken != playbackTransitionToken) return false
     val reported = if (partyRateNudge != null) snapshot.copy(playbackSpeed = partyBaseRate()) else snapshot
     playbackSnapshot = if (reported.durationMs <= 0L && playbackSnapshotKey == playbackKey) {
         reported.copy(durationMs = playbackSnapshot.durationMs)
@@ -158,6 +159,8 @@ internal fun PlayerScreenRuntime.resetIdentityStateIfNeeded() {
     val identity = activePlaybackKey
     if (lastResetPlaybackIdentity != identity) {
         lastResetPlaybackIdentity = identity
+        playbackTransitionToken += 1L
+        playerControllerSourceUrl = null
         shouldPlay = true
         initialLoadCompleted = false
         speedBoostRestoreSpeed = null
@@ -193,8 +196,13 @@ internal fun PlayerScreenRuntime.resetAddonSubtitlesIfSourceChanged() {
     val sourceIdentity = sourcePlaybackKey
     if (lastAddonSubtitleSourceIdentity == sourceIdentity) return
     lastAddonSubtitleSourceIdentity = sourceIdentity
-    SubtitleRepository.clear()
-    autoFetchedAddonSubtitlesForKey = null
+    val adopted = adoptedPreloadedAddonSubtitles?.takeIf { it.sourceKey == sourceIdentity }
+    if (adopted != null) {
+        SubtitleRepository.adoptPreloadedAddonSubtitles(adopted.subtitles)
+    } else {
+        SubtitleRepository.clear()
+        autoFetchedAddonSubtitlesForKey = null
+    }
 }
 
 internal fun PlayerScreenRuntime.currentPlaybackProgressPercent(

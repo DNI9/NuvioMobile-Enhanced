@@ -77,8 +77,11 @@ internal class UsenetSidecar(
     private var preparationOwner: Any? = null
     private var preparationKey: PreparationKey? = null
     private var preparationGeneration: Any? = null
-    // A prefetched session waiting for its Play. Guarded by mutex; the session itself holds the
-    // parsed NZB and cached articles, so nothing is kept twice.
+    // A prefetched session waiting for its Play. Guarded by mutex; kept independent from the
+    // currently playing session (`sessionId`/`playbackUrl`) so next-episode prefetch never
+    // interrupts active playback.
+    private var preparedSessionId: String? = null
+    @Volatile private var preparedPlaybackUrl: String? = null
     private var preparedStream: StreamItem? = null
     private var preparedKey: PreparationKey? = null
     private var preparedGeneration: Any? = null
@@ -187,13 +190,13 @@ internal class UsenetSidecar(
             preparationGeneration = generation
             cleanup.launch {
                 mutex.withLock {
-                    // A session that plays is never replaced by a guess.
+                    // A session that plays is never replaced by a stream-list guess.
                     if (!appForeground || !settings().prefetchResults || (sessionId != null && preparedStream == null)) {
                         return@withLock
                     }
-                    if (preparedStream != null) releaseSessionLocked()
+                    if (preparedStream != null || preparedSessionId != null) releasePreparedSessionLocked()
                     try {
-                        val resolved = openLocked(stream, season, episode, profileId)
+                        val resolved = openLocked(stream, season, episode, profileId, asPreparedOnly = true)
                         preparedStream = resolved
                         preparedKey = key
                         preparedGeneration = generation
@@ -201,8 +204,7 @@ internal class UsenetSidecar(
                             delay(PREPARED_LIFETIME_MS)
                             mutex.withLock {
                                 if (preparedGeneration === generation) {
-                                    preparedExpiry = null
-                                    releaseSessionLocked()
+                                    releasePreparedSessionLocked()
                                 }
                             }
                         }
@@ -216,6 +218,72 @@ internal class UsenetSidecar(
         }
     }
 
+    /**
+     * Opens [stream] for the upcoming episode while preserving any currently playing session.
+     * Returns the prepared [StreamItem] once ready, or null on failure/cancellation.
+     */
+    suspend fun prefetchNextEpisode(
+        owner: Any,
+        stream: StreamItem,
+        season: Int?,
+        episode: Int?,
+        profileId: Int?,
+    ): StreamItem? = withContext(Dispatchers.IO) {
+        if (!appForeground) return@withContext null
+        val key = preparationKey(stream, season, episode, profileId)
+        val generation = synchronized(preparationGuard) {
+            if (preparationOwner === owner && preparationKey == key && preparationJob?.isActive == true) {
+                return@synchronized null
+            }
+            preparationJob?.cancel()
+            preparationOwner = owner
+            preparationKey = key
+            Any().also { preparationGeneration = it }
+        } ?: run {
+            val activeJob = synchronized(preparationGuard) { preparationJob }
+            activeJob?.join()
+            return@withContext mutex.withLock {
+                preparedStream?.takeIf { preparedKey == key && process?.let(::isRunning) == true }
+            }
+        }
+
+        val deferred = CompletableDeferred<StreamItem?>()
+        val job = cleanup.launch {
+            var resolved: StreamItem? = null
+            try {
+                mutex.withLock {
+                    if (!appForeground || synchronized(preparationGuard) { preparationGeneration !== generation }) {
+                        return@withLock
+                    }
+                    if (preparedStream != null || preparedSessionId != null) releasePreparedSessionLocked()
+                    val opened = openLocked(stream, season, episode, profileId, asPreparedOnly = true)
+                    preparedStream = opened
+                    preparedKey = key
+                    preparedGeneration = generation
+                    resolved = opened
+                    preparedExpiry = cleanup.launch {
+                        delay(PREPARED_LIFETIME_MS)
+                        mutex.withLock {
+                            if (preparedGeneration === generation) {
+                                releasePreparedSessionLocked()
+                            }
+                        }
+                    }
+                }
+                deferred.complete(resolved)
+            } catch (e: CancellationException) {
+                deferred.complete(null)
+                throw e
+            } catch (_: Exception) {
+                deferred.complete(null)
+            }
+        }
+        synchronized(preparationGuard) {
+            if (preparationGeneration === generation) preparationJob = job else job.cancel()
+        }
+        deferred.await()
+    }
+
     /** Drops the prepared session of [owner], or of anyone when null; a session that plays stays. */
     fun cancelPrefetch(owner: Any? = null): Job {
         val generation = synchronized(preparationGuard) {
@@ -225,7 +293,7 @@ internal class UsenetSidecar(
             preparationGeneration.also { preparationGeneration = null }
         }
         return cleanup.launch {
-            mutex.withLock { if (generation != null && preparedGeneration === generation) releaseSessionLocked() }
+            mutex.withLock { if (generation != null && preparedGeneration === generation) releasePreparedSessionLocked() }
         }
     }
 
@@ -259,12 +327,12 @@ internal class UsenetSidecar(
             }
             val cached = preparedStream
             if (cached != null && preparedKey == key && process?.let(::isRunning) == true) {
-                clearPreparedLocked()
+                promotePreparedSessionLocked(cached.url)
                 cached.url?.let { url -> synchronized(traces) { traces[url] }?.mark("prepared_session_reused") }
                 return@withLock cached
             }
-            if (preparedStream != null) releaseSessionLocked()
-            openLocked(stream, season, episode, profileId)
+            if (preparedStream != null || preparedSessionId != null) releasePreparedSessionLocked()
+            openLocked(stream, season, episode, profileId, asPreparedOnly = false)
         }
     }
 
@@ -278,18 +346,29 @@ internal class UsenetSidecar(
         else headers + (USER_AGENT to configuration.downloadAgent)
     }
 
-    private suspend fun openLocked(stream: StreamItem, season: Int?, episode: Int?, profileId: Int?): StreamItem {
+    private suspend fun openLocked(
+        stream: StreamItem,
+        season: Int?,
+        episode: Int?,
+        profileId: Int?,
+        asPreparedOnly: Boolean = false,
+    ): StreamItem {
         val configuration = settings()
         val trace = Trace(configuration.fastMkvStartup, configuration.fastNzbFetch)
-        var previousId = sessionId
+        val previousActiveId = sessionId
+        val previousPreparedId = preparedSessionId
         var openedId: String? = null
         return try {
             trace.mark("resolve_lock_acquired")
             start(trace)
-            previousId = sessionId
+            val keepSessionId = if (asPreparedOnly) {
+                sessionId.orEmpty()
+            } else {
+                sessionId.orEmpty()
+            }
             trace.mark("engine_ready")
             val request = JSONObject().apply {
-                put("keepSessionId", previousId ?: "")
+                put("keepSessionId", keepSessionId)
                 // The NZB URL carries the indexer key, so profiles of one account share its cache
                 // entry and a profile switch does not download it again.
                 put("cacheScope", "unscoped")
@@ -356,8 +435,13 @@ internal class UsenetSidecar(
             )
             // Validate the entire response before replacing a working session.
             coroutineContext.ensureActive()
-            sessionId = newId
-            playbackUrl = url
+            if (asPreparedOnly) {
+                preparedSessionId = newId
+                preparedPlaybackUrl = url
+            } else {
+                sessionId = newId
+                playbackUrl = url
+            }
             sessionStats[newId] = SessionStats(stream.nzbServers, if (episode != null) ContentKind.SHOW else ContentKind.MOVIE)
             synchronized(playing) { playing[url] = stream }
             trace.engine = result.optJSONObject("startup") ?: JSONObject()
@@ -365,7 +449,11 @@ internal class UsenetSidecar(
             val nzbLookup = trace.engine.optJSONObject("nzbCache")?.optString("lookup")
             if (nzbLookup == "miss" || nzbLookup == "disabled") stats?.grabbed(stream.nzbUrl)
             synchronized(traces) { traces[url] = trace }
-            previousId?.let(::retireSessionLocked)
+            if (asPreparedOnly) {
+                previousPreparedId?.takeIf { it != newId && it != sessionId }?.let(::retireSessionLocked)
+            } else {
+                previousActiveId?.takeIf { it != newId }?.let(::retireSessionLocked)
+            }
             resolved
         } catch (e: Exception) {
             // Prefetches open here too, so a release found unplayable before it was chosen counts.
@@ -386,7 +474,8 @@ internal class UsenetSidecar(
                     "kind=${(e as? UsenetPreparationException)?.failure ?: "-"} error=${e.javaClass.simpleName}: " +
                     redacted(e.message.orEmpty()))
             }
-            if (previousId != null && sessionId == previousId && process?.let(::isRunning) == true) {
+            val activeStillAlive = previousActiveId != null && sessionId == previousActiveId && process?.let(::isRunning) == true
+            if (activeStillAlive || (asPreparedOnly && process?.let(::isRunning) == true && sessionId != null)) {
                 openedId?.let(::retireSessionLocked)
             } else {
                 stopLocked()
@@ -430,6 +519,7 @@ internal class UsenetSidecar(
         trace.mark("first_frame")
         cleanup.launch {
             val engine = mutex.withLock {
+                promotePreparedSessionLocked(url)
                 val id = sessionId?.takeIf { url == playbackUrl } ?: return@withLock null
                 runCatching {
                     val request = Request.Builder().url("$endpoint/sessions/$id/diagnostics")
@@ -469,27 +559,82 @@ internal class UsenetSidecar(
      * Only release the session owned by the exiting player. An older screen must not tear down a
      * newer playback session during navigation.
      */
+    fun promotePreparedSession(url: String?) {
+        if (url == null) return
+        cleanup.launch {
+            mutex.withLock { promotePreparedSessionLocked(url) }
+        }
+    }
+
+    private fun promotePreparedSessionLocked(url: String?) {
+        if (url == null || url != preparedPlaybackUrl) return
+        val previousActiveId = sessionId
+        val promotedId = preparedSessionId
+        val promotedUrl = preparedPlaybackUrl
+        clearPreparedLocked()
+        if (promotedId != null && promotedUrl != null) {
+            sessionId = promotedId
+            playbackUrl = promotedUrl
+            if (previousActiveId != null && previousActiveId != promotedId) {
+                retireSessionLocked(previousActiveId)
+            }
+        }
+    }
+
     fun release(url: String?) {
-        cleanup.launch { mutex.withLock { if (url != null && url == playbackUrl) releaseSessionLocked() } }
+        if (url == null) return
+        cleanup.launch {
+            mutex.withLock {
+                when (url) {
+                    playbackUrl -> releaseSessionLocked()
+                    preparedPlaybackUrl -> releasePreparedSessionLocked()
+                }
+            }
+        }
+    }
+
+    private suspend fun releasePreparedSessionLocked() {
+        val prepId = preparedSessionId
+        clearPreparedLocked()
+        if (prepId != null && prepId != sessionId) {
+            val answer = runCatching {
+                withTimeoutOrNull(2_000L) { control("/sessions/$prepId", null, delete = true) }
+            }.getOrNull()
+            if (answer == null) {
+                if (sessionId == null) {
+                    stopLocked()
+                    return
+                }
+                retireSessionLocked(prepId)
+            } else {
+                reportSessionLocked(prepId, answer)
+            }
+        }
     }
 
     private suspend fun releaseSessionLocked() {
-        clearPreparedLocked()
         val id = sessionId
         sessionId = null; playbackUrl = null
         try {
             if (id != null) {
                 val answer = withTimeoutOrNull(2_000L) { control("/sessions/$id", null, delete = true) }
-                if (answer == null) { stopLocked(); return }
+                if (answer == null) {
+                    if (preparedSessionId == null) stopLocked() else retireSessionLocked(id)
+                    return
+                }
                 reportSessionLocked(id, answer)
             }
-        } catch (_: Exception) { stopLocked(); return }
+        } catch (_: Exception) {
+            if (preparedSessionId == null) stopLocked() else id?.let(::retireSessionLocked)
+            return
+        }
+        if (preparedSessionId != null) return
         if (!appForeground) { stopLocked(); return }
         idleStop?.cancel()
         if (settings().prewarmOnLaunch) { idleStop = null; return }
         // Keep the initialized Go runtime and trust roots across episode changes, while dropping
         // all provider sockets, credentials and article buffers.
-        idleStop = cleanup.launch { delay(30_000); mutex.withLock { if (sessionId == null) stopLocked() } }
+        idleStop = cleanup.launch { delay(30_000); mutex.withLock { if (sessionId == null && preparedSessionId == null) stopLocked() } }
     }
 
     /** Adds what a closed session's providers did, as the engine answered its close, to their statistics. */
@@ -505,6 +650,7 @@ internal class UsenetSidecar(
 
     private fun clearPreparedLocked() {
         preparedExpiry?.cancel(); preparedExpiry = null
+        preparedSessionId = null; preparedPlaybackUrl = null
         preparedStream = null; preparedKey = null
         preparedGeneration = null
     }

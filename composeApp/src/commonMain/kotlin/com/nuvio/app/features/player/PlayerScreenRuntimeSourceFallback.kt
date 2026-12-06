@@ -40,9 +40,14 @@ internal fun PlayerScreenRuntime.playReplacementSource(stream: StreamItem, url: 
     stopActiveP2pStream()
     // A newer engine session has already replaced it; otherwise the source it played is left.
     UsenetPlayback.release(activeSourceUrl)
+    isSmoothTransitionPending = false
+    adoptedPreloadedQualityState = null
+    adoptedPreloadedAddonSubtitles = null
+    cancelNextEpisodePreload()
     externalSubtitles = stream.externalSubtitles
     activeSourceUrl = url
     activeSourceAudioUrl = null
+    syncActivePlaybackSourceForNewStream(url)
     activeSourceHeaders = sanitizePlaybackHeaders(stream.behaviorHints.proxyHeaders?.request)
     activeSourceResponseHeaders = sanitizePlaybackResponseHeaders(stream.behaviorHints.proxyHeaders?.response)
     activeStreamType = stream.streamType

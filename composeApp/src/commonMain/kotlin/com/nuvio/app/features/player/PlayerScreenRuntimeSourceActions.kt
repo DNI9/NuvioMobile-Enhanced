@@ -511,6 +511,7 @@ internal fun PlayerScreenRuntime.switchToSource(
     externalSubtitles = stream.externalSubtitles
     activeSourceUrl = url
     activeSourceAudioUrl = null
+    syncActivePlaybackSourceForNewStream(url)
     activeSourceHeaders = sanitizePlaybackHeaders(stream.behaviorHints.proxyHeaders?.request)
     activeSourceResponseHeaders = sanitizePlaybackResponseHeaders(stream.behaviorHints.proxyHeaders?.response)
     activeStreamType = stream.streamType
@@ -606,8 +607,13 @@ internal fun PlayerScreenRuntime.switchToEpisodeStream(
     }
     if (openExternalSourceUrl(stream)) return
     val url = stream.playableDirectUrl ?: return
+    val matchedPreload = consumePreloadedNextEpisodeForSwitch(episode.id, url)
+    UsenetPlayback.promotePreparedSession(url)
     countEpisodeSwitch(isAutoPlay)
-    resetEpisodePanelAndNextEpisodeState()
+    resetEpisodePanelAndNextEpisodeState(
+        keepRequestKey = matchedPreload?.requestKey,
+        keepUsenetUrl = url,
+    )
     flushWatchProgress()
     stopActiveP2pStream()
     // A newer engine session has already replaced it; otherwise the source it played is left.
@@ -626,6 +632,7 @@ internal fun PlayerScreenRuntime.switchToEpisodeStream(
     activeStreamType = stream.streamType
     activeSubtitleExtras = SubtitleRequestExtras.from(stream.behaviorHints, url)
     applyEpisodeStreamMetadata(stream, episode, resume)
+    syncActivePlaybackSourceForNewStream(url)
     InAppLogger.info(
         "Player/Source",
         "switch episode source videoId=${episode.id} s=${episode.season} e=${episode.episode} " +
@@ -642,13 +649,6 @@ internal fun PlayerScreenRuntime.switchToDownloadedEpisode(
     isAutoPlay: Boolean = false,
 ) {
     val localFileUri = DownloadsRepository.playableLocalFileUri(downloadItem) ?: return
-    countEpisodeSwitch(isAutoPlay)
-    resetEpisodePanelAndNextEpisodeState()
-    flushWatchProgress()
-    stopActiveP2pStream()
-    // A newer engine session has already replaced it; otherwise the source it played is left.
-    UsenetPlayback.release(activeSourceUrl)
-
     val fallbackVideoId = buildPlaybackVideoId(
         parentMetaId = parentMetaId,
         seasonNumber = episode.season,
@@ -656,6 +656,13 @@ internal fun PlayerScreenRuntime.switchToDownloadedEpisode(
         fallbackVideoId = episode.id,
     )
     val resolvedVideoId = episode.id.takeIf { it.isNotBlank() } ?: fallbackVideoId
+    val matchedPreload = consumePreloadedNextEpisodeForSwitch(resolvedVideoId, localFileUri)
+    countEpisodeSwitch(isAutoPlay)
+    resetEpisodePanelAndNextEpisodeState(keepRequestKey = matchedPreload?.requestKey)
+    flushWatchProgress()
+    stopActiveP2pStream()
+    // A newer engine session has already replaced it; otherwise the source it played is left.
+    UsenetPlayback.release(activeSourceUrl)
     val epEntry = WatchProgressRepository.progressForVideo(
         videoId = resolvedVideoId,
         parentMetaId = parentMetaId,
@@ -697,6 +704,7 @@ internal fun PlayerScreenRuntime.switchToDownloadedEpisode(
     activeVideoId = resolvedVideoId
     activeInitialPositionMs = epResumePositionMs
     activeInitialProgressFraction = epResumeFraction
+    syncActivePlaybackSourceForNewStream(localFileUri, isLocalOrDownloaded = true)
     controlsVisible = true
     InAppLogger.info(
         "Player/Source",
@@ -707,7 +715,6 @@ internal fun PlayerScreenRuntime.switchToDownloadedEpisode(
 
 internal fun PlayerScreenRuntime.playNextEpisode(automatic: Boolean = false) {
     if (nextEpisodeAutoPlaySearching || nextEpisodeAutoPlayCountdown != null) return
-    nextEpisodePreloadTriggered = false
     val playbackKey = activePlaybackKey
     val nextVideoId = nextEpisodeInfo?.takeIf { it.hasAired }?.videoId ?: return
     fun isCurrentRequest(): Boolean = playbackKey == activePlaybackKey &&
@@ -757,6 +764,9 @@ internal fun PlayerScreenRuntime.playNextEpisode(automatic: Boolean = false) {
         onNextEpisodeCardVisibleChanged = {
             if (playbackKey == activePlaybackKey) showNextEpisodeCard = it
         },
+        preloadedEpisodeProvider = { preloadedNextEpisode },
+        preloadJob = nextEpisodePreloadJob,
+        isPlaybackEnded = playbackSnapshot.isEnded,
     )?.let { job ->
         nextEpisodeAutoPlayJob = job
     }
@@ -803,16 +813,25 @@ internal fun PlayerScreenRuntime.openEpisodesPanel() {
     controlsVisible = false
 }
 
-private data class EpisodeResume(val positionMs: Long, val fraction: Float?)
+internal data class EpisodeResume(val positionMs: Long, val fraction: Float?)
 
-private fun PlayerScreenRuntime.resetEpisodePanelAndNextEpisodeState() {
+private fun PlayerScreenRuntime.resetEpisodePanelAndNextEpisodeState(
+    keepRequestKey: String? = null,
+    keepUsenetUrl: String? = null,
+) {
     showNextEpisodeCard = false
     showSourcesPanel = false
     showEpisodesPanel = false
     showLiveChannelsPanel = false
     showChaptersPanel = false
     episodeStreamsPanelState = EpisodeStreamsPanelState()
+    if (keepRequestKey == null) {
+        isSmoothTransitionPending = false
+        adoptedPreloadedQualityState = null
+        adoptedPreloadedAddonSubtitles = null
+    }
     cancelNextEpisodeAutoPlay()
+    cancelNextEpisodePreload(keepRequestKey = keepRequestKey, keepUsenetUrl = keepUsenetUrl)
     cancelStillWatchingPrompt()
     PlayerStreamsRepository.clearEpisodeStreams()
 }
@@ -835,7 +854,7 @@ private fun PlayerScreenRuntime.episodeProgress(epVideoId: String, episode: Meta
 private suspend fun PlayerScreenRuntime.newerServerResumeMs(stream: StreamItem, episode: MetaVideo): Long? =
     ServerPlayback.newerResumePositionMs(stream.playableDirectUrl, episodeProgress(episode.id, episode)?.lastUpdatedEpochMs)
 
-private fun PlayerScreenRuntime.resolveEpisodeResume(epVideoId: String, episode: MetaVideo): EpisodeResume {
+internal fun PlayerScreenRuntime.resolveEpisodeResume(epVideoId: String, episode: MetaVideo): EpisodeResume {
     val epEntry = episodeProgress(epVideoId, episode)?.takeIf { !it.isCompleted }
     val epResumeFraction = epEntry?.progressPercent
         ?.takeIf { it > 0f }
@@ -909,9 +928,44 @@ internal fun PlayerScreenRuntime.saveDirectStreamForReuse(
 }
 
 
+internal fun PlayerScreenRuntime.syncActivePlaybackSourceForNewStream(
+    url: String,
+    isLocalOrDownloaded: Boolean = false,
+) {
+    selectedPlayerQualityId = null
+    val preloadedQuality = adoptedPreloadedQualityState?.takeIf {
+        it.sourceUrl == url &&
+            activeTorrentInfoHash == null &&
+            activeSourceAudioUrl == null
+    }
+    if (preloadedQuality != null) {
+        if (isLiveTvPlayback) {
+            playerQualityState = preloadedQuality.copy(recommendedVariantId = null)
+            activePlaybackSourceUrl = url
+        } else {
+            playerQualityState = preloadedQuality
+            activePlaybackSourceUrl = preloadedQuality.playbackUrlFor(null) ?: url
+        }
+        return
+    }
+    val shouldInspectHls = !isLocalOrDownloaded &&
+        activeTorrentInfoHash == null &&
+        activeSourceAudioUrl == null &&
+        url.contains(".m3u8", ignoreCase = true)
+    val waitForQuality = shouldInspectHls && !isLiveTvPlayback
+    activePlaybackSourceUrl = if (waitForQuality) null else url
+    playerQualityState = PlayerQualitySelectionState(
+        isLoading = waitForQuality,
+        sourceUrl = url,
+    )
+}
+
 internal fun PlayerScreenRuntime.selectPlayerQuality(qualityId: String?) {
     selectedPlayerQualityId = qualityId.takeUnless { it == PlayerQualityAutoId }
     val selectedVariant = playerQualityState.selectedVariantFor(selectedPlayerQualityId)
+    playbackTransitionToken += 1L
+    playerControllerSourceUrl = null
+    isSmoothTransitionPending = false
     activePlaybackSourceUrl = playerQualityState.playbackUrlFor(selectedPlayerQualityId) ?: activeSourceUrl
     playbackSnapshot = playbackSnapshot.copy(
         isLoading = true,

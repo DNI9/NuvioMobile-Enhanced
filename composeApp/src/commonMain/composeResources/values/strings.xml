@@ -1396,7 +1396,7 @@
     <string name="settings_playback_reuse_binge_group">Reuse Binge Group</string>
     <string name="settings_playback_reuse_binge_group_description">Remember and reuse the last binge group across sessions (Continue Watching, Details, etc.).</string>
     <string name="settings_playback_preload_next_episode">Preload Next Episode Sources</string>
-    <string name="settings_playback_preload_next_episode_description">Start searching for sources in the background before the next episode button appears.</string>
+    <string name="settings_playback_preload_next_episode_description">Resolve sources, subtitles, skip intervals, and buffer the next episode ahead of the transition.</string>
     <string name="settings_playback_mini_player">Mini Player</string>
     <string name="settings_playback_mini_player_description">Shows the mini player button in the player so you can keep watching in a floating window while you browse. Picture in Picture when leaving the app works either way.</string>
     <string name="settings_playback_private_viewing">Private Viewing</string>

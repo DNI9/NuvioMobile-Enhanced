@@ -83,6 +83,16 @@ internal actual object UsenetPlatform {
 
     actual fun prefetch(owner: Any, stream: StreamItem, season: Int?, episode: Int?, profileId: Int) = Unit
 
+    actual suspend fun prefetchNextEpisode(
+        owner: Any,
+        stream: StreamItem,
+        season: Int?,
+        episode: Int?,
+        profileId: Int,
+    ): StreamItem? = null
+
+    actual fun promotePreparedSession(url: String?) = Unit
+
     actual fun cancelPrefetch(owner: Any) = Unit
 
     actual fun previewRanking(profile: StreamRankingProfile, samples: List<RankingSample>, mediaType: String): RankingPreview? = null

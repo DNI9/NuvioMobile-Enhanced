@@ -120,6 +120,15 @@ interface NuvioPlayerBridge {
     fun setKeyboardShortcutsEnabled(enabled: Boolean)
     fun setKeyboardShortcutHandler(handler: ((String) -> Unit)?)
     fun getProperty(name: String): String
+    fun setPlaybackToken(token: Long)
+    fun getPlaybackToken(): Long
+    fun preloadNextEpisode(
+        url: String,
+        headersJson: String?,
+        startPositionMs: Long,
+        lavfOptions: String?,
+    ): Boolean
+    fun clearPreloadedNextEpisode()
     fun destroy()
     fun releaseForExit()
 }

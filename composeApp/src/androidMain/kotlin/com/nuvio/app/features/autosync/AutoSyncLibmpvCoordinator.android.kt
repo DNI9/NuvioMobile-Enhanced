@@ -27,13 +27,14 @@ internal fun rememberLibmpvAutoSyncCoordinator(
     preferredSubtitleLanguage: String?,
     getMpvHost: () -> MpvAudioSyncHost?,
     onSubtitleDelayChanged: (Int) -> Unit,
+    playbackToken: Long = 0L,
 ): AutoSyncMpvCoordinator {
     val context = LocalContext.current
     val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
     val latestPreferredLanguage = rememberUpdatedState(preferredSubtitleLanguage)
     val latestGetMpvHost = rememberUpdatedState(getMpvHost)
     val latestOnSubtitleDelayChanged = rememberUpdatedState(onSubtitleDelayChanged)
-    val coordinator = remember(sourceUrl, sourceHeaders, scope) {
+    val coordinator = remember(playbackToken, sourceUrl, sourceHeaders, scope) {
         val subtitleHeaders: (String) -> Map<String, String> = { subtitleUrl ->
             latestExternalSubtitles.value
                 .firstOrNull { it.url == subtitleUrl }

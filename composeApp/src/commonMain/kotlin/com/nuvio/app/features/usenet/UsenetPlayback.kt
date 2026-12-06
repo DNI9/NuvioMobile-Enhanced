@@ -113,6 +113,21 @@ object UsenetPlayback {
         UsenetPlatform.prefetch(owner, first, season, episode, ProfileRepository.activeProfileId)
     }
 
+    /**
+     * Prepares [stream] for the next episode in the background while keeping the current episode playing.
+     */
+    suspend fun prefetchNextEpisode(owner: Any, stream: StreamItem, season: Int?, episode: Int?): StreamItem? {
+        if (!UsenetRepository.isSupported || !stream.needsUsenetPreparation || isMarkedUnavailable(stream)) {
+            return null
+        }
+        return UsenetPlatform.prefetchNextEpisode(owner, stream, season, episode, ProfileRepository.activeProfileId)
+    }
+
+    /** Promotes a prefetched standby session for [url] to the active playback slot. */
+    fun promotePreparedSession(url: String?) {
+        if (UsenetPlatform.isEngineUrl(url)) UsenetPlatform.promotePreparedSession(url)
+    }
+
     /** The screen [owner] closed or chose something else: its prefetched session is not needed. */
     fun cancelPrefetch(owner: Any) {
         if (UsenetRepository.isSupported) UsenetPlatform.cancelPrefetch(owner)

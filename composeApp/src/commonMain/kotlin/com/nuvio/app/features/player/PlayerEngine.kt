@@ -3,6 +3,18 @@ package com.nuvio.app.features.player
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 
+data class PreloadMediaRequest(
+    val requestKey: String,
+    val sourceUrl: String,
+    val sourceAudioUrl: String? = null,
+    val sourceHeaders: Map<String, String> = emptyMap(),
+    val sourceResponseHeaders: Map<String, String> = emptyMap(),
+    val clearKeys: String? = null,
+    val externalSubtitles: List<com.nuvio.app.features.streams.StreamSubtitle> = emptyList(),
+    val streamType: String? = null,
+    val startPositionMs: Long = 0L,
+)
+
 interface PlayerEngineController {
     val playbackEngine: AndroidPlaybackEngine? get() = null
     val supportsNightMode: Boolean get() = true
@@ -81,6 +93,10 @@ interface PlayerEngineController {
     suspend fun getChapters(): List<PlayerChapter> = emptyList()
     fun selectDiscTitle(index: Int) {}
     fun loadDiscTitleDetails() {}
+    /** Pre-buffers the upcoming episode without interrupting current playback. */
+    fun preloadNextEpisode(request: PreloadMediaRequest, onReady: (Boolean) -> Unit = {}) {}
+    /** Cancels and releases any buffered next-episode media (all when [requestKey] is null). */
+    fun clearPreloadedNextEpisode(requestKey: String? = null) {}
 }
 
 internal fun sanitizePlaybackHeaders(headers: Map<String, String>?): Map<String, String> {
@@ -127,6 +143,8 @@ expect fun PlatformPlayerSurface(
     playWhenReady: Boolean = true,
     initialPositionMs: Long? = null,
     initialPositionRequestKey: String? = null,
+    /** Monotonic token bumped on each source transition so reused surfaces drop stale snapshots. */
+    playbackToken: Long = 0L,
     resizeMode: PlayerResizeMode = PlayerResizeMode.Fit,
     playbackEngine: AndroidPlaybackEngine? = null,
     animeContent: Boolean = false,

@@ -1,5 +1,8 @@
 package com.nuvio.app.features.player
 
+import coil3.SingletonImageLoader
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
 import com.nuvio.app.core.i18n.localizedSeasonEpisodeCode
 import com.nuvio.app.core.network.NetworkCondition
 import com.nuvio.app.core.network.NetworkStatusRepository
@@ -119,8 +122,9 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
 
     LaunchedEffect(activePlaybackKey, activeSourceUrl, activeSourceAudioUrl, activeSourceHeaders, activeSourceResponseHeaders) {
         errorMessage = null
-        playerController = null
-        playerControllerSourceUrl = null
+        if (playerControllerPlaybackToken != playbackTransitionToken) {
+            playerControllerSourceUrl = null
+        }
         playbackSnapshot = PlayerPlaybackSnapshot()
         playbackSnapshotKey = null
         cancelNextEpisodeAutoPlay()
@@ -349,6 +353,13 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         if (activeTorrentInfoHash != null && p2pResolvedSourceUrl == null) return@LaunchedEffect
         val effectiveFetchKey = if (p2pResolvedSourceUrl != null) "$fetchKey|p2p" else fetchKey
         if (autoFetchedAddonSubtitlesForKey == effectiveFetchKey) return@LaunchedEffect
+        val adopted = adoptedPreloadedAddonSubtitles?.takeIf { it.sourceKey == sourcePlaybackKey }
+        if (adopted != null) {
+            SubtitleRepository.adoptPreloadedAddonSubtitles(adopted.subtitles)
+            autoFetchedAddonSubtitlesForKey = effectiveFetchKey
+            adoptedPreloadedAddonSubtitles = null
+            return@LaunchedEffect
+        }
         // Offline: leave the key unset so the fetch can run once connectivity returns.
         if (isNetworkOffline()) return@LaunchedEffect
         autoFetchedAddonSubtitlesForKey = effectiveFetchKey
@@ -907,6 +918,19 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
                 } else null,
             )
         } else null
+    }
+
+    val platformContext = LocalPlatformContext.current
+    LaunchedEffect(nextEpisodeInfo?.thumbnail, preloadedNextEpisode?.episode?.id) {
+        val thumbUrl = nextEpisodeInfo?.thumbnail?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (playerSettingsUiState.preloadNextEpisodeSources &&
+            preloadedNextEpisode?.episode?.id == nextEpisodeInfo?.videoId &&
+            !isNetworkOffline()
+        ) {
+            SingletonImageLoader.get(platformContext).enqueue(
+                ImageRequest.Builder(platformContext).data(thumbUrl).build(),
+            )
+        }
     }
 
     LaunchedEffect(playbackSnapshot.isEnded) {

@@ -12,6 +12,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.mkv.MatroskaExtractor
@@ -29,6 +30,40 @@ private val assHandlersByPlayer = Collections.synchronizedMap(WeakHashMap<ExoPla
 private val assMediaSourceFactoriesByPlayer =
     Collections.synchronizedMap(WeakHashMap<ExoPlayer, DefaultMediaSourceFactory>())
 private val assFontScaleByHandler = Collections.synchronizedMap(WeakHashMap<AssHandler, Float>())
+
+internal class AssPreloadSupport(
+    val assHandler: AssHandler,
+    val subtitleParserFactory: SubtitleParser.Factory,
+    private val renderersFactoryBase: RenderersFactory,
+) {
+    fun decorateExtractors(extractorsFactory: ExtractorsFactory): ExtractorsFactory =
+        extractorsFactory.withAssMkvSupportCompat(
+            subtitleParserFactory = subtitleParserFactory,
+            assHandler = assHandler,
+        )
+
+    fun wrapRenderersFactory(): RenderersFactory =
+        AssRenderersFactory(assHandler, renderersFactoryBase)
+
+    fun attachToPlayer(player: ExoPlayer, defaultMediaSourceFactory: DefaultMediaSourceFactory? = null) {
+        assHandlersByPlayer[player] = assHandler
+        if (defaultMediaSourceFactory != null) {
+            assMediaSourceFactoriesByPlayer[player] = defaultMediaSourceFactory
+        }
+        assHandler.init(player)
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal fun createAssPreloadSupportCompat(renderersFactory: RenderersFactory): AssPreloadSupport {
+    val assHandler = AssHandler()
+    val subtitleParserFactory = CompatAssSubtitleParserFactory(assHandler)
+    return AssPreloadSupport(
+        assHandler = assHandler,
+        subtitleParserFactory = subtitleParserFactory,
+        renderersFactoryBase = renderersFactory,
+    )
+}
 
 @OptIn(UnstableApi::class)
 internal fun ExoPlayer.Builder.buildWithAssSupportCompat(

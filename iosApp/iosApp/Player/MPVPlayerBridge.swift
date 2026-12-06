@@ -280,6 +280,27 @@ final class MPVPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
     func getErrorMessage() -> String { playerVC?.currentErrorMessage ?? "" }
     func getMediaInfoJson() -> String { playerVC?.getMediaInfoJson() ?? "{}" }
     func getProperty(name: String) -> String { playerVC?.getString(name) ?? "" }
+    func setPlaybackToken(token: Int64) { ensurePlayerViewController().pendingPlaybackToken = token }
+    func getPlaybackToken() -> Int64 { playerVC?.activePlaybackToken ?? 0 }
+
+    func preloadNextEpisode(
+        url: String,
+        headersJson: String?,
+        startPositionMs: Int64,
+        lavfOptions: String?
+    ) -> Bool {
+        guard let vc = playerVC else { return false }
+        return vc.preloadNextEpisode(
+            url,
+            requestHeaders: parseRequestHeaders(headersJson),
+            startPositionMs: startPositionMs,
+            lavfOptions: lavfOptions ?? ""
+        )
+    }
+
+    func clearPreloadedNextEpisode() {
+        playerVC?.clearPreloadedNextEpisode()
+    }
 
     func releaseForExit() {
         guard let playerVC, !playerVC.isPictureInPictureActive() else { return }
@@ -469,6 +490,10 @@ final class MPVPlayerViewController: UIViewController {
     private var mediaInfoGeneration: UInt64 = 0
     private var recentPlaybackLogs: [String] = []
     private var activeRequestHeaders: [String: String] = [:]
+    private var activeLavfOptions: String = MPVPlayerViewController.baseDemuxerLavfOptions
+    private var preloadedPlaylistEntry: (urlString: String, entryId: Int64)?
+    var pendingPlaybackToken: Int64 = 0
+    private(set) var activePlaybackToken: Int64 = 0
     private var keyboardShortcutsEnabled: Bool = true
     private var keyboardShortcutHandler: ((String) -> Void)?
 
@@ -947,7 +972,8 @@ final class MPVPlayerViewController: UIViewController {
             setSetupOption("tscale", "oversample")
         }
         configureBundledSubtitleFont()
-        setSetupOption("keep-open", "yes")
+        setSetupOption("keep-open", "always")
+        setSetupOption("prefetch-playlist", "yes")
         setSetupOption("target-colorspace-hint", "yes")
         setSetupOption("tone-mapping", "auto")
         setSetupOption("hdr-compute-peak", "yes")
@@ -1271,28 +1297,153 @@ final class MPVPlayerViewController: UIViewController {
         layoutPlayerSurfaces()
         clearPlaybackError()
         let sanitizedHeaders = sanitizeRequestHeaders(request.requestHeaders)
+        let effectiveLavfOptions = request.lavfOptions.isEmpty
+            ? MPVPlayerViewController.baseDemuxerLavfOptions
+            : request.lavfOptions
+        let headersChanged = sanitizedHeaders != activeRequestHeaders
+        let lavfChanged = effectiveLavfOptions != activeLavfOptions
         InAppLogBridge.shared.info(
             tag: "MPV/iOS",
             message: "loadfile url=\(redactedPlaybackUrlForLogs(request.urlString)) audio=\(!(request.audioUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) subtitles=\(request.subtitles.count) headers=\(sanitizedHeaders.keys.sorted().joined(separator: ","))"
         )
+        let trimmedAudio = (request.audioUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let canUsePlaylistSwitch = trimmedAudio.isEmpty && !headersChanged && !lavfChanged
+
         activeRequestHeaders = sanitizedHeaders
-        applyRequestHeaders(sanitizedHeaders)
-        setStringProperty(
-            "demuxer-lavf-o",
-            request.lavfOptions.isEmpty ? MPVPlayerViewController.baseDemuxerLavfOptions : request.lavfOptions
-        )
+        activeLavfOptions = effectiveLavfOptions
+        if headersChanged {
+            applyRequestHeaders(sanitizedHeaders)
+        }
+        if lavfChanged {
+            setStringProperty("demuxer-lavf-o", effectiveLavfOptions)
+        }
+
+        activePlaybackToken = pendingPlaybackToken
         isPlayerLoading = true
+        isPlayerPlaying = false
         isPlayerEnded = false
+        durationMs = 0
+        positionMs = 0
+        bufferedMs = 0
         playbackStateGeneration &+= 1
         invalidateMediaInfoCache()
         isFileLoaded = false
         startupSubtitles = request.subtitles
-        command("loadfile", args: [request.urlString, "replace"])
-        if let audioUrl = request.audioUrl, !audioUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+
+        let targetUrl = request.urlString
+        let coreGeneration = mpvGeneration
+        mpvQueue.async { [weak self] in
+            guard let self, self.mpvGeneration == coreGeneration, let ctx = self.mpv, !self.isPlayerDestroyed else { return }
+            if canUsePlaylistSwitch,
+               let entry = self.preloadedPlaylistEntry,
+               entry.urlString == targetUrl,
+               let matchedIndex = self.findPlaylistIndexLocked(ctx, entryId: entry.entryId)
+            {
+                self.preloadedPlaylistEntry = nil
+                let oldIndex = self.getInt("playlist-pos")
+                self.setStringOnQueue(ctx, "aid", "auto")
+                self.setIntOnQueue(ctx, "playlist-pos", Int64(matchedIndex))
+                if oldIndex >= 0 && oldIndex != matchedIndex {
+                    self.executeSyncCommandLocked(ctx, "playlist-remove", args: ["\(oldIndex)"])
+                }
+                InAppLogBridge.shared.info(tag: "MPV/iOS", message: "playlist-next switch index=\(matchedIndex)")
+                return
+            }
+
+            self.removePreloadedPlaylistEntryLocked(ctx)
+            self.executeSyncCommandLocked(ctx, "loadfile", args: [targetUrl, "replace"])
+        }
+        if !trimmedAudio.isEmpty, let audioUrl = request.audioUrl {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
                 self?.command("audio-add", args: [audioUrl, "select"], checkForErrors: false)
             }
         }
+    }
+
+    func preloadNextEpisode(
+        _ urlString: String,
+        requestHeaders: [String: String],
+        startPositionMs: Int64,
+        lavfOptions: String
+    ) -> Bool {
+        guard mpv != nil, !isPlayerDestroyed, !isEmbeddedPreviewMode, !Self.isMemoryConstrained else { return false }
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let sanitizedHeaders = sanitizeRequestHeaders(requestHeaders)
+        let effectiveLavfOptions = lavfOptions.isEmpty
+            ? MPVPlayerViewController.baseDemuxerLavfOptions
+            : lavfOptions
+        guard sanitizedHeaders == activeRequestHeaders, effectiveLavfOptions == activeLavfOptions else {
+            return false
+        }
+
+        let coreGeneration = mpvGeneration
+        mpvQueue.async { [weak self] in
+            guard let self, self.mpvGeneration == coreGeneration, let ctx = self.mpv, !self.isPlayerDestroyed else { return }
+            self.removePreloadedPlaylistEntryLocked(ctx)
+            if startPositionMs > 0 {
+                let startOpt = String(format: "start=+%.3f", Double(startPositionMs) / 1000.0)
+                self.executeSyncCommandLocked(ctx, "loadfile", args: [trimmed, "append", "-1", startOpt])
+            } else {
+                self.executeSyncCommandLocked(ctx, "loadfile", args: [trimmed, "append"])
+            }
+            let count = self.getInt("playlist-count")
+            if count >= 2 {
+                let entryId = Int64(self.getInt("playlist/\(count - 1)/id"))
+                if entryId >= 0 {
+                    self.preloadedPlaylistEntry = (urlString: trimmed, entryId: entryId)
+                    InAppLogBridge.shared.info(tag: "MPV/iOS", message: "playlist-append preload id=\(entryId)")
+                }
+            }
+        }
+        return true
+    }
+
+    func clearPreloadedNextEpisode() {
+        let coreGeneration = mpvGeneration
+        mpvQueue.async { [weak self] in
+            guard let self, self.mpvGeneration == coreGeneration, let ctx = self.mpv, !self.isPlayerDestroyed else { return }
+            self.removePreloadedPlaylistEntryLocked(ctx)
+        }
+    }
+
+    private func findPlaylistIndexLocked(_ ctx: OpaquePointer, entryId: Int64) -> Int? {
+        let count = getInt("playlist-count")
+        guard count > 0 else { return nil }
+        for index in 0..<count {
+            if Int64(getInt("playlist/\(index)/id")) == entryId {
+                return index
+            }
+        }
+        return nil
+    }
+
+    private func removePreloadedPlaylistEntryLocked(_ ctx: OpaquePointer) {
+        guard let entry = preloadedPlaylistEntry else { return }
+        preloadedPlaylistEntry = nil
+        guard let index = findPlaylistIndexLocked(ctx, entryId: entry.entryId) else { return }
+        let currentPos = getInt("playlist-pos")
+        if index != currentPos {
+            executeSyncCommandLocked(ctx, "playlist-remove", args: ["\(index)"])
+        }
+    }
+
+    private func setStringOnQueue(_ ctx: OpaquePointer, _ name: String, _ value: String) {
+        checkError(mpv_set_property_string(ctx, name, value))
+    }
+
+    private func setIntOnQueue(_ ctx: OpaquePointer, _ name: String, _ value: Int64) {
+        var data = value
+        checkError(mpv_set_property(ctx, name, MPV_FORMAT_INT64, &data))
+    }
+
+    private func executeSyncCommandLocked(_ ctx: OpaquePointer, _ command: String, args: [String?] = [], checkForErrors: Bool = true) {
+        let argv = makeCArgs(command, args)
+        var cargs = argv.map { $0.flatMap { UnsafePointer<CChar>(strdup($0)) } }
+        defer { for ptr in cargs where ptr != nil { free(UnsafeMutablePointer(mutating: ptr!)) } }
+        let ret = mpv_command(ctx, &cargs)
+        if checkForErrors { checkError(ret) }
     }
 
     private func isViewportReadyForPlayback(queuedAtUptime: TimeInterval) -> Bool {

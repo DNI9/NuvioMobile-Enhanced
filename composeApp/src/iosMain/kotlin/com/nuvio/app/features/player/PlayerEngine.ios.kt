@@ -63,6 +63,7 @@ actual fun PlatformPlayerSurface(
     playWhenReady: Boolean,
     initialPositionMs: Long?,
     initialPositionRequestKey: String?,
+    playbackToken: Long,
     resizeMode: PlayerResizeMode,
     playbackEngine: AndroidPlaybackEngine?,
     animeContent: Boolean,
@@ -86,7 +87,7 @@ actual fun PlatformPlayerSurface(
     val experimentalSinglePrimaryPictureInPictureEnabled =
         IosExperimentalPictureInPictureSettingsStorage.loadSinglePrimaryRendererEnabled()
     var subtitleText by remember { mutableStateOf("") }
-    LaunchedEffect(sourceUrl) { subtitleText = "" }
+    LaunchedEffect(sourceUrl, playbackToken) { subtitleText = "" }
     var subtitleStyle by remember { mutableStateOf(SubtitleStyleState.DEFAULT) }
 
     LaunchedEffect(Unit) { trimImageMemoryForPlayback() }
@@ -471,6 +472,43 @@ actual fun PlatformPlayerSurface(
                     PlayerKeyboardShortcut.fromWireCode(code)?.let(handler)
                 }
             }
+
+            override fun preloadNextEpisode(
+                request: PreloadMediaRequest,
+                onReady: (Boolean) -> Unit,
+            ) {
+                if (request.sourceUrl.isBlank() || !request.sourceAudioUrl.isNullOrBlank()) {
+                    onReady(false)
+                    return
+                }
+                val playbackDrm = PlaybackDrmRegistry.forUrl(request.sourceUrl)
+                if (playbackDrm.isUnsupportedByMpv()) {
+                    onReady(false)
+                    return
+                }
+                val spec = prepareIosPlaybackLoadSpec(
+                    url = request.sourceUrl,
+                    headers = request.sourceHeaders,
+                    clearKeys = request.clearKeys,
+                    playbackDrm = playbackDrm,
+                )
+                InAppLogger.info(
+                    "Player/iOS",
+                    "preload mpv url=${InAppLogger.redactUrl(spec.url)} startMs=${request.startPositionMs} " +
+                        "headers=${InAppLogger.headerKeys(sanitizePlaybackHeaders(request.sourceHeaders))}",
+                )
+                val accepted = bridge.preloadNextEpisode(
+                    url = spec.url,
+                    headersJson = spec.headersJson,
+                    startPositionMs = request.startPositionMs.coerceAtLeast(0L),
+                    lavfOptions = spec.lavfOptions,
+                )
+                onReady(accepted)
+            }
+
+            override fun clearPreloadedNextEpisode(requestKey: String?) {
+                bridge.clearPreloadedNextEpisode()
+            }
         }
     }
 
@@ -478,7 +516,7 @@ actual fun PlatformPlayerSurface(
     val coroutineScope = rememberCoroutineScope()
     val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
     val sanitizedSourceHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
-    val autoSyncCoordinator = remember(sourceUrl, sanitizedSourceHeaders, coroutineScope) {
+    val autoSyncCoordinator = remember(playbackToken, sourceUrl, sanitizedSourceHeaders, coroutineScope) {
         val subtitleHeaders: (String) -> Map<String, String> = { subtitleUrl ->
             latestExternalSubtitles.value
                 .firstOrNull { it.url == subtitleUrl }
@@ -512,12 +550,13 @@ actual fun PlatformPlayerSurface(
             PlayerSystemControlSource by controller {}
     }
 
-    LaunchedEffect(autoSyncController, sourceUrl, sourceAudioUrl, sourceHeaders, sourceResponseHeaders) {
+    LaunchedEffect(autoSyncController, sourceUrl, sourceAudioUrl, sourceHeaders, sourceResponseHeaders, playbackToken) {
         latestOnControllerReady.value(autoSyncController)
     }
 
     // Load file and set initial state
-    LaunchedEffect(bridge, sourceUrl, sourceAudioUrl, sourceHeaders, clearKeys, externalSubtitles) {
+    LaunchedEffect(bridge, playbackToken, sourceUrl, sourceAudioUrl, sourceHeaders, clearKeys, externalSubtitles) {
+        bridge.setPlaybackToken(playbackToken)
         InAppLogger.info(
             "Player/iOS",
             "load mpv url=${InAppLogger.redactUrl(sourceUrl)} audio=${!sourceAudioUrl.isNullOrBlank()} " +
@@ -537,19 +576,18 @@ actual fun PlatformPlayerSurface(
                 InAppLogger.warn("Player/iOS", "mpv only decrypts ClearKey keys from the playlist; this channel needs a license server")
             }
         }
-        val streamClearKeys = clearKeys?.takeIf { it.isNotBlank() && playbackDrm?.hasLocalClearKeys != true }
-        val lavfOptions = if (streamClearKeys != null) {
-            "${MpvBaseDemuxerLavfOptions},${clearKeyLavfOptions(streamClearKeys)}"
-        } else {
-            playbackDrm.mpvDemuxerLavfOptions()
-        }
-        val playbackSource = moveUrlCredentialsToHeader(sourceUrl, sourceHeaders)
+        val spec = prepareIosPlaybackLoadSpec(
+            url = sourceUrl,
+            headers = sourceHeaders,
+            clearKeys = clearKeys,
+            playbackDrm = playbackDrm,
+        )
         bridge.loadFileWithAudio(
-            videoUrl = playbackSource.url,
+            videoUrl = spec.url,
             audioUrl = sourceAudioUrl,
-            headersJson = encodePlaybackHeadersForBridge(playbackSource.headers),
+            headersJson = spec.headersJson,
             subtitlesJson = encodeExternalSubtitlesForBridge(externalSubtitles),
-            lavfOptions = lavfOptions,
+            lavfOptions = spec.lavfOptions,
         )
         if (playWhenReady) {
             InAppLogger.debug("Player/iOS", "initial play requested")
@@ -594,9 +632,17 @@ actual fun PlatformPlayerSurface(
     // Polling for snapshots
     LaunchedEffect(bridge) {
         var lastReportedError: String? = null
+        var lastToken = 0L
         var chapters = emptyList<PlayerChapter>()
         var chaptersDurationMs = 0L
         while (isActive) {
+            val token = bridge.getPlaybackToken()
+            if (token != lastToken) {
+                lastToken = token
+                chapters = emptyList()
+                chaptersDurationMs = 0L
+                lastReportedError = null
+            }
             val durationMs = bridge.getDurationMs()
             if (durationMs > 0L && durationMs != chaptersDurationMs) {
                 chaptersDurationMs = durationMs
@@ -623,6 +669,7 @@ actual fun PlatformPlayerSurface(
                 null
             }
             val snapshot = PlayerPlaybackSnapshot(
+                playbackToken = token,
                 isLoading = bridge.getIsLoading(),
                 isOpening = bridge.getIsOpening(),
                 isPlaying = bridge.getIsPlaying(),
@@ -781,6 +828,32 @@ private fun Int.toHexByte(): String {
         append(digits[value / 16])
         append(digits[value % 16])
     }
+}
+
+private data class IosPlaybackLoadSpec(
+    val url: String,
+    val headersJson: String?,
+    val lavfOptions: String,
+)
+
+private fun prepareIosPlaybackLoadSpec(
+    url: String,
+    headers: Map<String, String>,
+    clearKeys: String?,
+    playbackDrm: PlaybackDrm? = PlaybackDrmRegistry.forUrl(url),
+): IosPlaybackLoadSpec {
+    val streamClearKeys = clearKeys?.takeIf { it.isNotBlank() && playbackDrm?.hasLocalClearKeys != true }
+    val lavfOptions = if (streamClearKeys != null) {
+        "${MpvBaseDemuxerLavfOptions},${clearKeyLavfOptions(streamClearKeys)}"
+    } else {
+        playbackDrm.mpvDemuxerLavfOptions()
+    }
+    val playbackSource = moveUrlCredentialsToHeader(url, headers)
+    return IosPlaybackLoadSpec(
+        url = playbackSource.url,
+        headersJson = encodePlaybackHeadersForBridge(playbackSource.headers),
+        lavfOptions = lavfOptions,
+    )
 }
 
 private fun encodeExternalSubtitlesForBridge(subtitles: List<com.nuvio.app.features.streams.StreamSubtitle>): String? {

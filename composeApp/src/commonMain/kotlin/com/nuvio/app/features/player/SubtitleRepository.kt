@@ -91,6 +91,30 @@ object SubtitleRepository {
         _error.value = null
     }
 
+    /**
+     * Fetches addon subtitles for an upcoming item without altering active playback state.
+     */
+    suspend fun fetchAddonSubtitlesSnapshot(
+        type: String,
+        videoId: String,
+        extras: SubtitleRequestExtras? = null,
+    ): List<AddonSubtitle> {
+        val requests = addonSubtitleRequests(type, videoId, extras)
+        if (requests.isEmpty()) return emptyList()
+        return loadAddonSubtitles(requests) { _, _ -> }
+    }
+
+    /**
+     * Adopts subtitles prefetched ahead of episode transition as the active subtitle list.
+     */
+    fun adoptPreloadedAddonSubtitles(subtitles: List<AddonSubtitle>) {
+        activeFetchJob?.cancel()
+        _loadingProgress.value = null
+        _addonSubtitles.value = subtitles
+        _error.value = null
+        _isLoading.value = false
+    }
+
     private suspend fun executeSubtitleFetch(
         type: String,
         videoId: String,

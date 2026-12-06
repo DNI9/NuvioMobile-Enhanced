@@ -174,6 +174,28 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         val resolvingTorrentInfoHash = activeTorrentInfoHash
 
         selectedPlayerQualityId = null
+        val preloadedQuality = adoptedPreloadedQualityState?.takeIf {
+            it.sourceUrl == resolvingSourceUrl &&
+                activeTorrentInfoHash == null &&
+                activeSourceAudioUrl == null
+        }
+        adoptedPreloadedQualityState = null
+        if (preloadedQuality != null) {
+            if (isLiveTvPlayback) {
+                playerQualityState = preloadedQuality.copy(recommendedVariantId = null)
+                activePlaybackSourceUrl = resolvingSourceUrl
+            } else {
+                playerQualityState = preloadedQuality
+                activePlaybackSourceUrl = preloadedQuality.playbackUrlFor(null) ?: resolvingSourceUrl
+            }
+            InAppLogger.info(
+                "Player/Quality",
+                "adopted preloaded quality state variants=${preloadedQuality.variants.size} " +
+                    "playbackUrl=${InAppLogger.redactUrl(activePlaybackSourceUrl)}",
+            )
+            return@LaunchedEffect
+        }
+
         val shouldInspectHls = activeTorrentInfoHash == null &&
             activeSourceAudioUrl == null &&
             activeSourceUrl.contains(".m3u8", ignoreCase = true)
@@ -319,19 +341,42 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             )
         }
         val resolvedAutoEngine = resolvedAutoEngineState.value
+        resolvedAndroidPlaybackEngine = resolvedAutoEngine
+        val effectivePlaybackEngine = playbackEngineOverride ?: resolvedAutoEngine
+        val discPlaybackEnabled = !isLiveTvPlayback && !parentMetaType.equals("live", ignoreCase = true)
+        val activeEngineKey = if (isIos) {
+            EngineSurfaceKey(
+                engine = null,
+                liveStream = isLiveTvPlayback,
+                discPlaybackEnabled = discPlaybackEnabled,
+            )
+        } else {
+            EngineSurfaceKey(
+                engine = effectivePlaybackEngine,
+                liveStream = isLiveTvPlayback,
+                discPlaybackEnabled = discPlaybackEnabled,
+            )
+        }
 
         if (playerSurfaceSourceUrl != null) {
-            key(playbackKey) {
+            key(activeEngineKey) {
                 val active = remember { mutableStateOf(true) }
-                DisposableEffect(Unit) {
+                val currentPlaybackKey by androidx.compose.runtime.rememberUpdatedState(playbackKey)
+                val currentPlaybackToken by androidx.compose.runtime.rememberUpdatedState(playbackTransitionToken)
+                val currentSurfaceSourceUrl by androidx.compose.runtime.rememberUpdatedState(playerSurfaceSourceUrl)
+                val currentResolvedAutoEngine by androidx.compose.runtime.rememberUpdatedState(resolvedAutoEngine)
+                DisposableEffect(activeEngineKey) {
                     InAppLogger.info(
                         "Player",
                         "Surface attached runtime=${this@RenderPlayerRuntimeUi.hashCode()} " +
-                            "video=${playbackKey.videoId} s=${playbackKey.seasonNumber} e=${playbackKey.episodeNumber} " +
-                            "engine=${playbackKey.playbackEngine} source=${playbackKey.sourceIdentity.hashCode()}",
+                            "engine=${activeEngineKey.engine} live=${activeEngineKey.liveStream} " +
+                            "video=${currentPlaybackKey.videoId}",
                     )
                     onDispose {
                         active.value = false
+                        playerController = null
+                        playerControllerSourceUrl = null
+                        playerControllerPlaybackToken = 0L
                         InAppLogger.info("Player", "Surface detached runtime=${this@RenderPlayerRuntimeUi.hashCode()}")
                     }
                 }
@@ -349,29 +394,36 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                     playWhenReady = shouldPlay,
                     initialPositionMs = activeInitialPositionMs.takeIf { it > 0L },
                     initialPositionRequestKey = initialPositionRequestKey,
+                    playbackToken = playbackTransitionToken,
                     resizeMode = if (partyPanelInset > 0.dp) PlayerResizeMode.Fit else resizeMode,
-                    playbackEngine = playbackEngineOverride ?: resolvedAutoEngine,
+                    playbackEngine = effectivePlaybackEngine,
                     animeContent = animeContentState.value,
-                    discPlaybackEnabled = !isLiveTvPlayback && !parentMetaType.equals("live", ignoreCase = true),
+                    discPlaybackEnabled = discPlaybackEnabled,
                     liveStream = isLiveTvPlayback,
                     controlsVisible = playerSettingsUiState.liftSubtitlesWithControls &&
                         controlsVisible && !playerControlsLocked && !isInPip && fold == null,
                     onInitialPositionHandled = { key, handled ->
-                        if (active.value && playbackKey == activePlaybackKey && key == currentInitialPositionRequestKey()) {
+                        if (active.value && currentPlaybackKey == activePlaybackKey && key == currentInitialPositionRequestKey()) {
                             initialSeekApplied = handled
                         }
                     },
                     onControllerReady = { controller ->
-                        if (active.value && playbackKey == activePlaybackKey) {
+                        val expectedSource = currentSurfaceSourceUrl
+                        if (active.value && currentPlaybackKey == activePlaybackKey && expectedSource != null) {
                             playerController = controller
-                            playerControllerSourceUrl = playerSurfaceSourceUrl
+                            playerControllerSourceUrl = expectedSource
+                            playerControllerPlaybackToken = currentPlaybackToken
                         }
                     },
                     onSnapshot = { snapshot ->
-                        if (!active.value || !updatePlaybackSnapshot(snapshot, playbackKey)) return@PlatformPlayerSurface
+                        if (!active.value || snapshot.playbackToken != currentPlaybackToken) return@PlatformPlayerSurface
+                        if (!updatePlaybackSnapshot(snapshot, currentPlaybackKey)) return@PlatformPlayerSurface
                         checkAutoSubtitleRewindWatermark(snapshot.positionMs)
                         refreshAudioTracksIfChanged()
-                        if (!snapshot.isLoading) initialLoadCompleted = true
+                        if (!snapshot.isLoading) {
+                            initialLoadCompleted = true
+                            isSmoothTransitionPending = false
+                        }
                         if (snapshot.isPlaying && !snapshot.isLoading) UsenetPlayback.onFirstFrame(activeSourceUrl)
                         if (snapshot.isEnded) {
                             shouldPlay = false
@@ -379,7 +431,8 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                         }
                     },
                     onError = { message ->
-                        if (!active.value || playbackKey != activePlaybackKey) return@PlatformPlayerSurface
+                        if (!active.value || currentPlaybackKey != activePlaybackKey) return@PlatformPlayerSurface
+                        isSmoothTransitionPending = false
                         if (message != null && tryRefreshExpiredLinkAfterError(message)) {
                             return@PlatformPlayerSurface
                         }
@@ -391,7 +444,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                         }
                         // Engine failover is decided here, driven by its own player setting;
                         // the engine's own decoder/MIME retries have already been tried.
-                        if (message != null && maybeFailoverPlaybackEngine(resolvedAutoEngine)) {
+                        if (message != null && maybeFailoverPlaybackEngine(currentResolvedAutoEngine)) {
                             return@PlatformPlayerSurface
                         }
                         errorMessage = message
@@ -842,7 +895,25 @@ private fun BoxScope.RenderPlaybackOverlays(
         val snapshotIsLoading by remember(runtime) { derivedStateOf { playbackSnapshot.isLoading } }
         val snapshotDurationMs by remember(runtime) { derivedStateOf { playbackSnapshot.durationMs } }
         val displayedPositionMs = scrubbingPositionMs ?: overlaySnapshot.positionMs
-        val openingOverlayVisible = playerSettingsUiState.showLoadingOverlay && !initialLoadCompleted && errorMessage == null
+        var smoothOverlayGraceExpiredToken by remember { mutableStateOf(-1L) }
+        val smoothTransitionGraceActive = isSmoothTransitionPending &&
+            smoothOverlayGraceExpiredToken != playbackTransitionToken &&
+            errorMessage == null &&
+            !initialLoadCompleted
+        LaunchedEffect(isSmoothTransitionPending, initialLoadCompleted, playbackTransitionToken) {
+            if (isSmoothTransitionPending && !initialLoadCompleted) {
+                val activeToken = playbackTransitionToken
+                kotlinx.coroutines.delay(450L)
+                smoothOverlayGraceExpiredToken = activeToken
+                isSmoothTransitionPending = false
+            } else if (initialLoadCompleted && isSmoothTransitionPending) {
+                isSmoothTransitionPending = false
+            }
+        }
+        val openingOverlayVisible = playerSettingsUiState.showLoadingOverlay &&
+            !initialLoadCompleted &&
+            !smoothTransitionGraceActive &&
+            errorMessage == null
         val showNetworkSpeed = openingOverlayVisible &&
             playerSettingsUiState.showPlayerLoadingStatus &&
             p2pInitialLoadingMessage == null
@@ -938,6 +1009,7 @@ private fun BoxScope.RenderPlaybackOverlays(
         },
         onDismissNextEpisode = {
             cancelNextEpisodeAutoPlay()
+            cancelNextEpisodeMediaPreload()
             nextEpisodeCardDismissed = true
             showNextEpisodeCard = false
         },
@@ -1367,6 +1439,12 @@ private fun PlayerScreenRuntime.currentUserRatingTarget(): TrackingRatingTarget?
     remember(parentMetaId, contentType, parentMetaType, activeVideoId, activeSeasonNumber, activeEpisodeNumber) {
         if (isLiveTvPlayback) null else currentTrackingMedia().toUserRatingTarget()
     }
+
+private data class EngineSurfaceKey(
+    val engine: AndroidPlaybackEngine?,
+    val liveStream: Boolean,
+    val discPlaybackEnabled: Boolean,
+)
 
 private const val MOVIE_RECOMMENDATION_LIMIT = 10
 
