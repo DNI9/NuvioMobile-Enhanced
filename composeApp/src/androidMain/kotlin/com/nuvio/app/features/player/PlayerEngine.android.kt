@@ -5718,7 +5718,7 @@ private fun diagnosticPlaybackSource(value: String): String = runCatching {
     "scheme=${uri.scheme ?: "none"},host=${host.ifBlank { "none" }},port=${uri.port},loopback=$isLoopback"
 }.getOrDefault("unparseable")
 
-private fun isLoopbackPlaybackSource(value: String): Boolean = runCatching {
+internal fun isLoopbackPlaybackSource(value: String): Boolean = runCatching {
     when (Uri.parse(value).host.orEmpty().lowercase()) {
         "127.0.0.1", "localhost", "::1" -> true
         else -> false
